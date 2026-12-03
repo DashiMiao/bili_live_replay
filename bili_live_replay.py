@@ -39,6 +39,7 @@ import os
 import platform
 import re
 import shutil
+import signal
 import stat
 import subprocess
 import sys
@@ -48,6 +49,7 @@ import time
 import urllib.parse
 import zipfile
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextlib import contextmanager
 from datetime import datetime, timezone, timedelta
 from pathlib import Path
 
@@ -67,7 +69,7 @@ API_SESSION = "https://api.live.bilibili.com/xlive/web-room/v1/videoService/GetU
 API_ROOM = "https://api.live.bilibili.com/room/v1/Room/get_info"
 API_NAV = "https://api.bilibili.com/x/web-interface/nav"
 
-VERSION = "1.1.1"
+VERSION = "1.1.2"
 AUTHOR = "dashimiao"
 
 
@@ -744,7 +746,7 @@ STRINGS = {
         "err_nothing": "请提供日期列表（YYYY-MM-DD）或使用 --recent N",
         "err_recent_pos": "--recent 必须为正整数",
         "err_date": "日期格式错误: {d}（应为 YYYY-MM-DD）",
-        "interrupted": "已中断（Ctrl+C），已清理临时文件",
+        "interrupted": "已中断（Ctrl+C），正在清理临时文件...",
     },
     "en": {
         "description": "bilibili live replay downloader",
@@ -769,7 +771,7 @@ STRINGS = {
         "err_nothing": "please provide dates (YYYY-MM-DD) or use --recent N",
         "err_recent_pos": "--recent must be a positive integer",
         "err_date": "invalid date: {d} (expected YYYY-MM-DD)",
-        "interrupted": "interrupted (Ctrl+C), temporary files cleaned",
+        "interrupted": "interrupted (Ctrl+C), cleaning up temporary files...",
     },
 }
 
@@ -1203,6 +1205,26 @@ def _scan_items(outdir: Path, items: list):
     return n, size
 
 
+@contextmanager
+def _ignore_sigint():
+    """清理期间临时忽略 Ctrl+C，避免清理逻辑被后续 SIGINT 打断。
+
+    非主线程无法安装信号处理器，此时退化为不处理。
+    """
+    try:
+        old = signal.signal(signal.SIGINT, signal.SIG_IGN)
+    except (ValueError, OSError):
+        yield
+        return
+    try:
+        yield
+    finally:
+        try:
+            signal.signal(signal.SIGINT, old)
+        except (ValueError, OSError):
+            pass
+
+
 def _download_aria2c(items: list, outdir: Path, referer: str, aria2c: str,
                      jobs: int = 64, tries: int = 5, retry_wait: int = 2,
                      logname: str = "aria2c.log") -> bool:
@@ -1240,14 +1262,24 @@ def _download_aria2c(items: list, outdir: Path, referer: str, aria2c: str,
                     _print_progress(done, total, speed, now - t0)
                 time.sleep(0.5)
         except KeyboardInterrupt:
-            # 用户按了 Ctrl+C：先结束 aria2c 子进程再抛出，交给顶层处理
-            p.terminate()
-            try:
-                p.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                p.kill()
-            sys.stdout.write("\n")
-            sys.stdout.flush()
+            # 用户按了 Ctrl+C：先结束 aria2c 子进程再抛出，交给顶层处理。
+            # 此阶段忽略后续 SIGINT，避免连按 Ctrl+C 把清理逻辑本身打断。
+            with _ignore_sigint():
+                sys.stdout.write("\n")
+                sys.stdout.flush()
+                try:
+                    p.terminate()
+                except OSError:
+                    # 子进程可能已随终端的 SIGINT 自行退出
+                    pass
+                try:
+                    p.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    try:
+                        p.kill()
+                        p.wait(timeout=5)
+                    except (OSError, subprocess.TimeoutExpired):
+                        pass
             raise
         done, _ = _scan_items(outdir, items)
         _print_progress(done, total, 0.0, time.time() - t0)
@@ -1332,11 +1364,15 @@ def _download_py(items: list, outdir: Path, session, headers, cdn_hosts) -> bool
                     last_t = now
                     _print_progress(ok, total, speed, now - t0)
         except KeyboardInterrupt:
-            for fut in futures:
-                fut.cancel()
-            ex.shutdown(wait=False, cancel_futures=True)
-            sys.stdout.write("\n")
-            sys.stdout.flush()
+            # 取消排队任务并等待线程收尾；此阶段忽略后续 SIGINT，
+            # 避免连按 Ctrl+C 把清理逻辑本身打断。
+            with _ignore_sigint():
+                sys.stdout.write("\n")
+                sys.stdout.flush()
+                for fut in futures:
+                    fut.cancel()
+                ex.shutdown(wait=False, cancel_futures=True)
+                ex.shutdown(wait=True)
             raise
     _print_progress(ok, total, 0.0, time.time() - t0)
     sys.stdout.write("\n")
@@ -2022,10 +2058,15 @@ if __name__ == "__main__":
     try:
         main()
     except KeyboardInterrupt:
-        msg = "\n" + get_strings()["interrupted"] + "\n"
-        sys.stderr.write(msg)
-        sys.stderr.flush()
-        # 清理临时文件
-        shutil.rmtree(WORK_DIR, ignore_errors=True)
-        # 用 os._exit 立即退出，避免被卡住的下载线程/子进程拖住（否则 Ctrl+C 停不下来）
-        os._exit(130)
+        # 清理期间忽略后续 Ctrl+C，避免清理逻辑本身被再次打断。
+        # 否则连按 Ctrl+C 会在 except 块内抛出新的 KeyboardInterrupt，
+        # 最终变成 PyInstaller 的未捕获异常。
+        try:
+            with _ignore_sigint():
+                msg = "\n" + get_strings()["interrupted"] + "\n"
+                sys.stderr.write(msg)
+                sys.stderr.flush()
+                shutil.rmtree(WORK_DIR, ignore_errors=True)
+        finally:
+            # 用 os._exit 立即退出，避免被卡住的下载线程/子进程拖住（否则 Ctrl+C 停不下来）
+            os._exit(130)
