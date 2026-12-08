@@ -29,14 +29,36 @@ try {
 
 const child = spawn(binaryPath, process.argv.slice(2), { stdio: "inherit" });
 
-// 转发 Ctrl+C / 终止信号，让 Python 端能正常清理临时文件
-for (const sig of ["SIGINT", "SIGTERM"]) {
-  process.on(sig, () => {
-    if (!child.killed) {
-      child.kill(sig);
+// 终端会把 Ctrl+C 发给同一前台进程组里的 Python 子进程，这里不要再转发一次：
+// POSIX 上会造成重复 SIGINT；Windows 上 child.kill("SIGINT") 会直接 TerminateProcess，
+// 让 Python 来不及清理临时文件。保持父进程存活，等子进程退出后按其状态退出。
+process.on("SIGINT", () => {
+  // Windows 上 child.kill("SIGINT") 等价于 TerminateProcess，会跳过 Python 清理；
+  // 控制台 Ctrl+C 已经会发给子进程，这里只保持父进程存活等待它退出。
+  // POSIX 上如果极端情况下子进程没收到信号，2 秒后再兜底转发一次。
+  if (process.platform !== "win32") {
+    setTimeout(() => {
+      if (child.exitCode === null && child.signalCode === null) {
+        try {
+          child.kill("SIGINT");
+        } catch (_) {
+          // 子进程可能刚好退出
+        }
+      }
+    }, 2000).unref();
+  }
+});
+
+// SIGTERM 不会由终端 Ctrl+C 产生，需要显式转发给子进程。
+process.on("SIGTERM", () => {
+  if (child.exitCode === null && child.signalCode === null) {
+    try {
+      child.kill("SIGTERM");
+    } catch (_) {
+      // 子进程可能刚好退出
     }
-  });
-}
+  }
+});
 
 child.on("error", (err) => {
   console.error(`无法运行 ${binaryPath}: ${err.message}`);

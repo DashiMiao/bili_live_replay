@@ -51,13 +51,9 @@ import zipfile
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import contextmanager
 from datetime import datetime, timezone, timedelta
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
-try:
-    import requests
-except ImportError:
-    sys.stderr.write("缺少 requests 库，请先安装：pip install requests\n")
-    sys.exit(1)
+# requests 只在真正需要网络时才导入；--version / --help 不必为它付出启动时间。
 
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/120.0 Safari/537.36")
@@ -69,7 +65,7 @@ API_SESSION = "https://api.live.bilibili.com/xlive/web-room/v1/videoService/GetU
 API_ROOM = "https://api.live.bilibili.com/room/v1/Room/get_info"
 API_NAV = "https://api.bilibili.com/x/web-interface/nav"
 
-VERSION = "1.1.2"
+VERSION = "1.1.3"
 AUTHOR = "dashimiao"
 
 
@@ -92,6 +88,7 @@ UPDATE_CACHE = CACHE_DIR / "update-check.json"
 UPDATE_CACHE_TTL = 3600
 UPDATE_CHECK_TIMEOUT = 5
 UPDATE_MAX_BYTES = 256 * 1024 * 1024
+UPDATE_MAX_FILES = 5000
 
 # 下载上限：防止恶意服务器/播放列表耗尽磁盘或内存
 MAX_TOOL_BYTES = 256 * 1024 * 1024
@@ -418,8 +415,12 @@ def _verify_npm_integrity(path: Path, integrity: str) -> bool:
     return False
 
 
-def _extract_npm_binary(tarball: Path, dest_dir: Path, exe_name: str):
-    """从 npm 平台包中只提取指定二进制，并核对包内 SHA256SUMS。"""
+def _extract_npm_bundle(tarball: Path, dest_dir: Path, exe_name: str):
+    """从 npm 平台包提取 bin/ 下的全部文件，并逐个核对 SHA256SUMS。
+
+    返回 (单文件版路径, 目录版路径或 None)；失败返回 None。
+    目录版（onedir）启动时不需要解压，能显著减少 Windows/macOS 的启动等待。
+    """
     try:
         with tarfile.open(tarball, "r:gz") as tf:
             checksums_file = tf.extractfile("package/SHA256SUMS")
@@ -427,45 +428,166 @@ def _extract_npm_binary(tarball: Path, dest_dir: Path, exe_name: str):
                 warn("更新包缺少 SHA256SUMS，拒绝自动更新")
                 return None
             text = checksums_file.read(1 << 20).decode("utf-8", "replace")
-            expected = None
+            expected = {}
             for line in text.splitlines():
-                parts = line.split()
-                if len(parts) >= 2 and parts[1].lstrip("*") == f"bin/{exe_name}":
-                    expected = parts[0].lower()
-                    break
-            if not expected or not re.fullmatch(r"[0-9a-f]{64}", expected):
+                parts = line.split(maxsplit=1)
+                if len(parts) != 2:
+                    continue
+                digest, rel = parts[0].lower(), parts[1].lstrip("*").replace("\\", "/")
+                if not re.fullmatch(r"[0-9a-f]{64}", digest):
+                    continue
+                pure = PurePosixPath(rel)
+                if pure.is_absolute() or ".." in pure.parts or "." in pure.parts:
+                    continue
+                if rel.startswith("bin/"):
+                    expected[rel] = digest
+            legacy_rel = f"bin/{exe_name}"
+            app_rel = f"bin/app/{exe_name}"
+            if legacy_rel not in expected:
                 warn("更新包 SHA256SUMS 中没有有效的二进制哈希")
                 return None
-            source = tf.extractfile(f"package/bin/{exe_name}")
-            if source is None:
-                warn("更新包中缺少平台二进制")
+            if len(expected) > UPDATE_MAX_FILES:
+                warn("更新包文件数量超过上限，拒绝自动更新")
                 return None
-            dest = dest_dir / exe_name
-            fd, tmp_name = tempfile.mkstemp(dir=dest_dir,
-                                            prefix=f".{exe_name}.", suffix=".tmp")
-            tmp = Path(tmp_name)
-            hasher = hashlib.sha256()
-            total = 0
-            try:
-                with os.fdopen(fd, "wb") as out:
-                    for chunk in iter(lambda: source.read(1 << 20), b""):
-                        total += len(chunk)
-                        if total > UPDATE_MAX_BYTES:
-                            warn("更新包二进制超过大小上限")
-                            return None
-                        out.write(chunk)
-                        hasher.update(chunk)
-                if hasher.hexdigest().lower() != expected:
-                    warn("更新包二进制 SHA256 校验失败")
+
+            # 只取清单里列出的文件；tar 包里的多余条目一律忽略。
+            wanted = {"package/" + rel: rel for rel in expected}
+            found = {}
+            for member in tf:
+                rel = wanted.get(member.name)
+                if rel is None:
+                    continue
+                if not member.isfile():
+                    warn(f"更新包包含非普通文件，拒绝自动更新: {rel}")
                     return None
-                os.chmod(tmp, 0o755)
-                os.replace(tmp, dest)
-                return dest
-            finally:
-                tmp.unlink(missing_ok=True)
+                found[rel] = member
+                if len(found) == len(wanted):
+                    break
+            missing = [rel for rel in expected if rel not in found]
+            if missing:
+                warn(f"更新包缺少文件，拒绝自动更新: {missing[0]}")
+                return None
+
+            total_expected = sum(member.size for member in found.values())
+            if total_expected > UPDATE_MAX_BYTES:
+                warn("更新包解压后超过大小上限，拒绝自动更新")
+                return None
+
+            bundle = Path(tempfile.mkdtemp(dir=dest_dir, prefix="bundle-"))
+            os.chmod(bundle, 0o700)
+            try:
+                for rel, member in found.items():
+                    dest = bundle / Path(*PurePosixPath(rel).parts)
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    source = tf.extractfile(member)
+                    if source is None:
+                        warn(f"更新包无法读取文件: {rel}")
+                        raise RuntimeError(rel)
+                    fd, tmp_name = tempfile.mkstemp(
+                        dir=dest.parent, prefix=f".{dest.name}.", suffix=".tmp")
+                    tmp = Path(tmp_name)
+                    hasher = hashlib.sha256()
+                    written = 0
+                    try:
+                        with os.fdopen(fd, "wb") as out:
+                            for chunk in iter(lambda: source.read(1 << 20), b""):
+                                written += len(chunk)
+                                if written > member.size:
+                                    warn(f"更新包文件大小异常: {rel}")
+                                    raise RuntimeError(rel)
+                                out.write(chunk)
+                                hasher.update(chunk)
+                        if hasher.hexdigest().lower() != expected[rel]:
+                            warn(f"更新包文件 SHA256 校验失败: {rel}")
+                            raise RuntimeError(rel)
+                        mode = 0o755 if rel in (legacy_rel, app_rel) else 0o644
+                        os.chmod(tmp, mode)
+                        os.replace(tmp, dest)
+                        tmp = None
+                    finally:
+                        if tmp is not None:
+                            tmp.unlink(missing_ok=True)
+                        source.close()
+            except Exception:
+                shutil.rmtree(bundle, ignore_errors=True)
+                raise
+
+            legacy = bundle / "bin" / exe_name
+            app = bundle / "bin" / "app" / exe_name
+            return legacy, app if app.is_file() else None
     except Exception as e:
         warn(f"解压更新包失败: {e}")
         return None
+
+
+def _is_onedir_runtime() -> bool:
+    """当前是否运行在 PyInstaller 目录模式（程序旁边有 _internal/）。"""
+    meipass = getattr(sys, "_MEIPASS", None)
+    if not meipass:
+        return False
+    try:
+        return Path(meipass).resolve().parent == Path(sys.executable).resolve().parent
+    except OSError:
+        return False
+
+
+def _install_onedir_update(target_dir: Path, new_app_dir: Path) -> bool:
+    """在 Unix 上就地替换目录模式程序（先换 _internal，再换可执行文件）。
+
+    先把新文件复制到目标目录内的暂存目录，成功后再原子重命名，避免
+    复制到一半时把正在使用的旧版本破坏掉。
+    """
+    target_exe = target_dir / Path(sys.executable).name
+    new_exe = new_app_dir / target_exe.name
+    target_internal = target_dir / "_internal"
+    new_internal = new_app_dir / "_internal"
+    if not (target_exe.is_file() and new_exe.is_file()
+            and target_internal.is_dir() and new_internal.is_dir()):
+        warn("更新包目录结构不完整，拒绝自动更新")
+        return False
+
+    token = f"{os.getpid()}-{int(time.time())}"
+    staging = target_dir / f"._internal.new.{token}"
+    backup = target_dir / f"_internal.old.{token}"
+    try:
+        shutil.copytree(new_internal, staging)
+    except OSError as e:
+        shutil.rmtree(staging, ignore_errors=True)
+        warn(f"无法准备新版本文件: {e}")
+        return False
+    try:
+        os.replace(target_internal, backup)
+    except OSError as e:
+        shutil.rmtree(staging, ignore_errors=True)
+        warn(f"无法备份当前版本: {e}")
+        return False
+    try:
+        os.replace(staging, target_internal)
+    except OSError as e:
+        try:
+            os.replace(backup, target_internal)
+        except OSError:
+            pass
+        shutil.rmtree(staging, ignore_errors=True)
+        warn(f"无法替换程序目录: {e}")
+        return False
+
+    tmp = target_dir / f".{target_exe.name}.new.{token}"
+    try:
+        shutil.copy2(new_exe, tmp)
+        os.chmod(tmp, 0o755)
+        os.replace(tmp, target_exe)
+    except OSError as e:
+        tmp.unlink(missing_ok=True)
+        shutil.rmtree(target_internal, ignore_errors=True)
+        try:
+            os.replace(backup, target_internal)
+        except OSError:
+            pass
+        warn(f"无法替换可执行文件: {e}")
+        return False
+    shutil.rmtree(backup, ignore_errors=True)
+    return True
 
 
 def _is_npm_install() -> bool:
@@ -591,7 +713,7 @@ def _auto_update(latest_version: str) -> bool:
 
     platform_package = _npm_platform_package()
     if not platform_package:
-        warn(f"当前平台不支持自动更新，请手动更新：npm install -g {NPM_PACKAGE}@latest")
+        warn(f"当前平台不支持自动更新，请手动更新：npm install -g {NPM_PACKAGE}")
         return False
     meta = _fetch_registry_json(f"{NPM_REGISTRY}/{platform_package}/{latest_version}")
     if not meta:
@@ -628,26 +750,39 @@ def _auto_update(latest_version: str) -> bool:
         warn("npm 包 integrity 校验失败，拒绝自动更新")
         tarball_path.unlink(missing_ok=True)
         return False
-    new_binary = _extract_npm_binary(tarball_path, update_dir, exe_name)
+    for old_bundle in update_dir.glob("bundle-*"):
+        shutil.rmtree(old_bundle, ignore_errors=True)
+    extracted = _extract_npm_bundle(tarball_path, update_dir, exe_name)
     tarball_path.unlink(missing_ok=True)
-    if not new_binary:
+    if not extracted:
         return False
+    legacy_binary, app_binary = extracted
+    onedir = _is_onedir_runtime()
+
+    # npm 更新后，当前可执行文件路径会被替换成同布局的新文件；用它来校验。
+    expected_binary = (app_binary if onedir else None) or legacy_binary
+    new_binary = (app_binary if onedir else None) or legacy_binary
 
     if os.name != "nt":
         target = Path(sys.executable).resolve()
-        # npm 安装版优先用 npm 更新（同时更新 JS 启动器）；失败则直接替换二进制
-        if _is_npm_install() and _npm_update_and_verify(latest_version, new_binary):
+        # npm 安装版优先用 npm 更新（同时更新 JS 启动器）；失败则直接替换文件
+        if _is_npm_install() and _npm_update_and_verify(latest_version, expected_binary):
             os.environ["BILI_LIVE_REPLAY_UPDATED"] = "1"
             try:
                 os.execv(sys.executable, [sys.executable, *sys.argv[1:]])
             except OSError as e:
                 sys.exit(f"更新完成但重启失败: {e}；请重新运行命令")
-        try:
-            os.replace(new_binary, target)
-        except OSError as e:
-            warn(f"无法替换当前可执行文件: {e}")
-            warn(f"请手动更新：npm install -g {NPM_PACKAGE}@{latest_version}")
-            return False
+        if onedir and app_binary:
+            if not _install_onedir_update(target.parent, app_binary.parent):
+                warn(f"请手动更新：npm install -g {NPM_PACKAGE}")
+                return False
+        else:
+            try:
+                os.replace(legacy_binary, target)
+            except OSError as e:
+                warn(f"无法替换当前可执行文件: {e}")
+                warn(f"请手动更新：npm install -g {NPM_PACKAGE}")
+                return False
         os.environ["BILI_LIVE_REPLAY_UPDATED"] = "1"
         try:
             os.execv(str(target), [str(target), *sys.argv[1:]])
@@ -655,12 +790,12 @@ def _auto_update(latest_version: str) -> bool:
             sys.exit(f"更新完成但重启失败: {e}；请重新运行命令")
         return True
 
-    # Windows 不能覆盖正在运行的 exe：优先用 npm 更新，否则给出已校验的新文件
-    if _is_npm_install() and _npm_update_and_verify(latest_version, new_binary):
+    # Windows 不能覆盖正在运行的可执行文件：优先用 npm 更新，否则给出已校验的新文件
+    if _is_npm_install() and _npm_update_and_verify(latest_version, expected_binary):
         sys.exit(0)
-    warn(f"新版本已下载并校验到: {new_binary}")
-    warn(f"Windows 下无法替换正在运行的 exe，请关闭程序后手动替换，"
-         f"或运行: npm install -g {NPM_PACKAGE}@{latest_version}")
+    warn(f"新版本已下载并校验到: {new_binary.parent if onedir and app_binary else new_binary}")
+    warn(f"Windows 下无法替换正在运行的文件，请关闭程序后手动替换，"
+         f"或运行: npm install -g {NPM_PACKAGE}")
     return False
 
 
@@ -716,7 +851,7 @@ def _enforce_latest_version():
     if _auto_update(latest_raw):
         sys.exit("自动更新已下载，但未能重启；请重新运行命令。")
     sys.exit(f"当前版本 {VERSION} 已过期，自动更新失败。"
-             f"请手动更新：npm install -g {NPM_PACKAGE}@latest")
+             f"请手动更新：npm install -g {NPM_PACKAGE}")
 
 
 # --------------------------------------------------------------------------- #
@@ -861,6 +996,10 @@ PROXY = None
 
 def _new_session():
     """新建 requests 会话；默认直连，显式 --proxy 时才走代理。"""
+    try:
+        import requests
+    except ImportError:
+        sys.exit("缺少 requests 库，请先安装：pip install requests")
     s = requests.Session()
     # 不读取 HTTP(S)_PROXY / REQUESTS_CA_BUNDLE 等环境变量
     s.trust_env = False
@@ -2055,6 +2194,12 @@ def main():
 
 
 if __name__ == "__main__":
+    # PyInstaller 启动阶段由 pyinstaller_hooks/rthook_sigint.py 接管 SIGINT；
+    # 应用加载完成后恢复默认处理器，让 Ctrl+C 继续走下面的清理流程。
+    try:
+        signal.signal(signal.SIGINT, signal.default_int_handler)
+    except (ValueError, OSError):
+        pass
     try:
         main()
     except KeyboardInterrupt:

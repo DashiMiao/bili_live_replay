@@ -1,7 +1,9 @@
 import base64
 import hashlib
+import io
 import os
 import sys
+import tarfile
 import tempfile
 import time
 import unittest
@@ -93,6 +95,104 @@ class SecurityTests(unittest.TestCase):
             self.assertFalse(b._verify_npm_integrity(Path(name), ""))
         finally:
             os.unlink(name)
+
+    def _make_update_tarball(self, path: Path, files: dict):
+        checksums = "".join(
+            f"{hashlib.sha256(data).hexdigest()}  {name[len('package/'):]}\n"
+            for name, data in files.items()
+        )
+        all_files = dict(files)
+        all_files["package/SHA256SUMS"] = checksums.encode()
+        with tarfile.open(path, "w:gz") as tf:
+            for name, data in all_files.items():
+                info = tarfile.TarInfo(name)
+                info.size = len(data)
+                info.mode = 0o755
+                tf.addfile(info, io.BytesIO(data))
+
+    def test_extract_npm_bundle_prefers_onedir(self):
+        with tempfile.TemporaryDirectory() as td:
+            td = Path(td)
+            tarball = td / "pkg.tgz"
+            self._make_update_tarball(tarball, {
+                "package/bin/bili_live_replay": b"legacy",
+                "package/bin/app/bili_live_replay": b"app",
+                "package/bin/app/_internal/lib.bin": b"lib",
+                "package/bin/app/_internal/Lorem ipsum.txt": b"text",
+            })
+            result = b._extract_npm_bundle(tarball, td, "bili_live_replay")
+            self.assertIsNotNone(result)
+            legacy, app = result
+            self.assertEqual(legacy.read_bytes(), b"legacy")
+            self.assertEqual(app.read_bytes(), b"app")
+            self.assertEqual((app.parent / "_internal" / "lib.bin").read_bytes(), b"lib")
+            self.assertEqual((app.parent / "_internal" / "Lorem ipsum.txt").read_bytes(), b"text")
+
+    def test_extract_npm_bundle_rejects_bad_hash_and_traversal(self):
+        with tempfile.TemporaryDirectory() as td:
+            td = Path(td)
+            tarball = td / "pkg.tgz"
+            self._make_update_tarball(tarball, {
+                "package/bin/bili_live_replay": b"legacy",
+            })
+            # 篡改包内文件，但保留原来的 SHA256SUMS
+            tampered = td / "tampered.tgz"
+            with tarfile.open(tarball, "r:gz") as src, tarfile.open(tampered, "w:gz") as dst:
+                for member in src:
+                    if member.name == "package/bin/bili_live_replay":
+                        data = b"tampered"
+                        member.size = len(data)
+                        dst.addfile(member, io.BytesIO(data))
+                    else:
+                        dst.addfile(member, src.extractfile(member))
+            self.assertIsNone(b._extract_npm_bundle(tampered, td, "bili_live_replay"))
+            self.assertEqual(list(td.glob("bundle-*")), [])
+
+            # 清单里带路径穿越的条目应被忽略，只提取合法的 bin/ 文件
+            evil = td / "evil.tgz"
+            checksums = (hashlib.sha256(b"x").hexdigest()
+                         + "  bin/../evil\n"
+                         + hashlib.sha256(b"legacy").hexdigest()
+                         + "  bin/bili_live_replay\n")
+            with tarfile.open(evil, "w:gz") as tf:
+                for name, data in {
+                    "package/SHA256SUMS": checksums.encode(),
+                    "package/bin/bili_live_replay": b"legacy",
+                    "package/evil": b"x",
+                }.items():
+                    info = tarfile.TarInfo(name)
+                    info.size = len(data)
+                    tf.addfile(info, io.BytesIO(data))
+            result = b._extract_npm_bundle(evil, td, "bili_live_replay")
+            self.assertIsNotNone(result)
+            self.assertFalse((td / "evil").exists())
+            self.assertEqual(list(td.glob("bundle-*/evil")), [])
+
+    def test_install_onedir_update_swaps_internal_and_exe(self):
+        with tempfile.TemporaryDirectory() as td:
+            td = Path(td)
+            target = td / "app"
+            new = td / "new"
+            (target / "_internal").mkdir(parents=True)
+            (new / "_internal").mkdir(parents=True)
+            target_exe = target / "bili_live_replay"
+            target_exe.write_bytes(b"old-exe")
+            (target / "_internal" / "old.bin").write_bytes(b"old")
+            (new / "bili_live_replay").write_bytes(b"new-exe")
+            (new / "_internal" / "new.bin").write_bytes(b"new")
+
+            original_executable = b.sys.executable
+            try:
+                b.sys.executable = str(target_exe)
+                self.assertTrue(b._install_onedir_update(target, new))
+            finally:
+                b.sys.executable = original_executable
+
+            self.assertEqual(target_exe.read_bytes(), b"new-exe")
+            self.assertEqual((target / "_internal" / "new.bin").read_bytes(), b"new")
+            self.assertFalse((target / "_internal" / "old.bin").exists())
+            self.assertEqual(list(target.glob("_internal.old.*")), [])
+            self.assertEqual(list(target.glob("._internal.new.*")), [])
 
     def test_old_version_is_blocked_if_update_fails(self):
         original_version = b.VERSION

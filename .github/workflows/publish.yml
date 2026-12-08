@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "要发布的版本号（例如 1.1.2）"
+        description: "要发布的版本号（例如 1.1.3）"
         required: true
-        default: "1.1.2"
+        default: "1.1.3"
 
 jobs:
   # 1) 在各平台用 PyInstaller 编译出原生二进制，作为 artifact 暂存
@@ -66,11 +66,15 @@ jobs:
       - name: 暂存二进制（带平台后缀，避免重名）
         shell: bash
         run: |
+          set -euo pipefail
           if [ "${{ matrix.os }}" = "windows-latest" ]; then
             cp dist/bili_live_replay.exe "bili_live_replay-${{ matrix.pkg }}.exe"
           else
             cp dist/bili_live_replay "bili_live_replay-${{ matrix.pkg }}"
           fi
+          # 目录版单独打 tar，避免 upload-artifact 丢失可执行权限/符号链接
+          tar -czf "bili_live_replay-${{ matrix.pkg }}-app.tar.gz" \
+            -C dist/onedir/bili_live_replay .
 
       - name: 生成 SHA256
         shell: bash
@@ -107,27 +111,35 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          mkdir -p npm/linux-x64/bin npm/darwin-x64/bin npm/darwin-arm64/bin npm/win32-x64/bin
+          for pkg in linux-x64 darwin-x64 darwin-arm64 win32-x64; do
+            mkdir -p "npm/$pkg/bin/app"
+          done
           cp .binaries/bili_live_replay-linux-x64    npm/linux-x64/bin/bili_live_replay
           cp .binaries/bili_live_replay-darwin-x64   npm/darwin-x64/bin/bili_live_replay
           cp .binaries/bili_live_replay-darwin-arm64 npm/darwin-arm64/bin/bili_live_replay
           cp .binaries/bili_live_replay-win32-x64.exe npm/win32-x64/bin/bili_live_replay.exe
+          for pkg in linux-x64 darwin-x64 darwin-arm64 win32-x64; do
+            tar -xzf ".binaries/bili_live_replay-$pkg-app.tar.gz" -C "npm/$pkg/bin/app"
+          done
           chmod +x npm/linux-x64/bin/bili_live_replay \
                    npm/darwin-x64/bin/bili_live_replay \
-                   npm/darwin-arm64/bin/bili_live_replay
+                   npm/darwin-arm64/bin/bili_live_replay \
+                   npm/linux-x64/bin/app/bili_live_replay \
+                   npm/darwin-x64/bin/app/bili_live_replay \
+                   npm/darwin-arm64/bin/app/bili_live_replay
 
       - name: 生成 SHA256 校验和
         shell: bash
         run: |
           set -euo pipefail
-          sha256sum npm/linux-x64/bin/bili_live_replay \
-                    npm/darwin-x64/bin/bili_live_replay \
-                    npm/darwin-arm64/bin/bili_live_replay \
-                    npm/win32-x64/bin/bili_live_replay.exe > SHA256SUMS
-          for pkg in linux-x64 darwin-x64 darwin-arm64; do
-            ( cd "npm/$pkg" && sha256sum bin/bili_live_replay > SHA256SUMS )
+          : > SHA256SUMS
+          for pkg in linux-x64 darwin-x64 darwin-arm64 win32-x64; do
+            tmp="$(mktemp)"
+            ( cd "npm/$pkg" && find bin -type f -print0 | sort -z | xargs -0 sha256sum ) > "$tmp"
+            cp "$tmp" "npm/$pkg/SHA256SUMS"
+            sed "s#  bin/#  $pkg/bin/#" "$tmp" >> SHA256SUMS
+            rm -f "$tmp"
           done
-          ( cd npm/win32-x64 && sha256sum bin/bili_live_replay.exe > SHA256SUMS )
           cp SHA256SUMS npm/bili_live_replay/SHA256SUMS
 
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
