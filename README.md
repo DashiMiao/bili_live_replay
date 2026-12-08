@@ -103,7 +103,14 @@ python3 bili_live_replay.py --room-id 9308312 --cookie-file cookie.txt 2026-11-1
 python3 build.py
 ```
 
-会在 `dist/` 目录生成当前平台的可执行文件（Linux 为 `bili_live_replay`，Windows 为 `bili_live_replay.exe`，macOS 为 `bili_live_replay`）。
+会在 `dist/` 目录生成两种产物：
+
+- `dist/bili_live_replay`（Windows 为 `dist\bili_live_replay.exe`）：单文件版，方便拷贝；
+- `dist/onedir/bili_live_replay/`：目录版，整个文件夹一起拷贝，启动时不需要解压，**启动更快**。
+
+> PyInstaller 单文件版每次运行都要把内嵌文件解压到临时目录，Windows Defender / macOS 安全扫描可能让 `--version` 也等上几秒。npm 安装版会优先使用目录版来避免这个问题；手动拷贝时也建议优先用目录版。
+>
+> `build.py` 还会给 PyInstaller 的启动引导脚本注入 Ctrl+C 处理：启动阶段按 Ctrl+C 会安静退出，不再打印 `pyi_rth_inspect` / `pyimod01_archive` 的 traceback。
 
 ### 各平台依赖说明
 
@@ -169,10 +176,17 @@ npm registry: @miaodashi/bili_live_replay
 如果当前版本较旧：
 
 - **源码运行**：仅当仓库干净时执行 `git pull --ff-only`，然后重新启动；有本地修改则拒绝运行。
-- **npm 安装版（Linux / macOS）**：优先 `npm install ... --ignore-scripts`；失败则下载平台包，校验 npm `dist.integrity` 和包内 `SHA256SUMS` 后原子替换二进制并重启。
-- **单文件 PyInstaller 二进制（Linux / macOS）**：下载平台包并校验后原子替换当前可执行文件并重启。
-- **Windows**：npm 安装版会尝试 `npm install ... --ignore-scripts`；单文件版受 Windows 文件锁限制，会自动下载并校验新文件，但可能需要关闭程序后手动替换。
+- **npm 安装版（Linux / macOS）**：优先 `npm install ... --ignore-scripts`；失败则下载平台包，校验 npm `dist.integrity` 和包内 `SHA256SUMS` 后替换文件并重启。平台包同时包含目录版和单文件版，优先使用启动更快的目录版。
+- **目录版 PyInstaller 二进制（Linux / macOS）**：下载平台包并校验后，先替换 `_internal/`，再替换可执行文件并重启；任一步失败会恢复旧版本。
+- **单文件 PyInstaller 二进制（Linux / macOS）**：下载平台包并校验后原子替换当前可执行文件并重启；旧版单文件安装会自动更新，不需要手动迁移。
+- **Windows**：npm 安装版会尝试 `npm install ... --ignore-scripts`；目录版/单文件版受 Windows 文件锁限制，会自动下载并校验新文件，但可能需要关闭程序后手动替换。
 - **更新失败**：直接退出，不再继续运行旧版本。
+
+手动更新时不需要指定版本号，npm 会自动安装 `latest`：
+
+```bash
+npm install -g @miaodashi/bili_live_replay
+```
 
 默认是**强制在线检查**：每次启动都必须能访问 npm registry；离线、registry 不可达、或无法确认最新版本时会直接退出，缓存不能绕过。
 
@@ -246,7 +260,7 @@ export BILI_ALLOW_OFFLINE=1
 - 只需要 `SESSDATA` 即可登录。程序会从完整 Cookie 中**只提取 SESSDATA**，不会把 `bili_jct` 等其它字段发送给 B 站接口或任何第三方。
 - Cookie 只放在 API 会话的 cookie jar 中，作用域限制为 `.bilibili.com`；m3u8 和分片请求不携带 Cookie。
 - 接口最多返回近 14 天的回放。
-- 下载过程中按 `Ctrl+C` 可立即中断（会自动结束 aria2c 子进程并清理临时文件）。
+- 下载过程中按 `Ctrl+C` 可立即中断（会自动结束 aria2c 子进程并清理临时文件）；启动阶段按 `Ctrl+C` 也会安静退出，不会打印 PyInstaller 的 traceback。
 - 默认直连下载（绕过系统代理）；若开了代理/梯子导致问题，默认已不受影响，如确需走代理用 `--proxy` 指定。
 - **不要以 root/sudo 运行本工具**；程序会直接拒绝 root。
 - **不要把 Cookie 提交到 git**；`cookie.txt`、`*.cookie`、`.env` 已加入 `.gitignore`。
@@ -313,8 +327,8 @@ bili_live_replay --version
 配置完成后，在 GitHub Actions 手动运行 `publish` 并输入版本号，或直接打版本 tag：
 
 ```bash
-git tag v1.1.2
-git push origin v1.1.2
+git tag v1.1.3
+git push origin v1.1.3
 ```
 
 工作流会：
